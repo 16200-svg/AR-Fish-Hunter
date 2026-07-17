@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AR เกมยิงปลา (Hand Tracking)</title>
+    <!-- นำเข้า Tailwind CSS สำหรับจัดรูปแบบ UI -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- นำเข้า MediaPipe Libraries สำหรับ Hand Tracking -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        /* --- Module: style.css --- */
+        body { margin: 0; overflow: hidden; background-color: #000; touch-action: none; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        
+        /* ซ่อนวิดีโอต้นฉบับ เราจะวาดมันลงบน Canvas แทนเพื่อซ้อนทับภาพเกม */
+        .input_video { display: none; }
+        
+        /* ตั้งค่า Canvas ให้เต็มจอ */
+        .output_canvas {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            object-fit: cover;
+            z-index: 1;
+        }
+
+        /* เลเยอร์ UI ต้องอยู่บนสุดและให้คลิกทะลุได้ (ยกเว้นปุ่ม) */
+        #ui-layer {
+            position: absolute; top: 0; left: 0;
+            width: 100%; height: 100%;
+            z-index: 10;
+            pointer-events: none; 
+        }
+
+        .interactive-btn { pointer-events: auto; }
+
+        /* เอฟเฟกต์ตัวหนังสือตอนทำ Combo */
+        @keyframes pop {
+            0% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.5); opacity: 1; text-shadow: 0 0 10px #f59e0b; }
+            100% { transform: scale(1); opacity: 0; }
+        }
+        .combo-text { animation: pop 0.6s ease-out forwards; }
+    </style>
+</head>
+<body class="text-white font-sans selection:bg-none">
+
+    <!-- วิดีโอรับภาพจากกล้อง (ซ่อนไว้) -->
+    <video class="input_video" autoplay playsinline></video>
+
+    <!-- Canvas หลักสำหรับวาดภาพกล้องและเกม (AR) -->
+    <canvas class="output_canvas" id="gameCanvas"></canvas>
+
+    <!-- --- Module: ui.js (HTML Structure) --- -->
+    <div id="ui-layer" class="flex flex-col justify-between p-4">
+        
+        <!-- แถบ HUD ด้านบน (คะแนน, เวลา) -->
+        <div class="flex justify-between items-start" id="hud" style="display: none;">
+            <div class="bg-black/60 p-3 rounded-lg border border-blue-400 backdrop-blur-sm shadow-lg">
+                <p class="text-xs text-blue-200 uppercase tracking-wider">Score</p>
+                <p class="text-3xl font-bold text-yellow-400" id="scoreDisplay">0</p>
+            </div>
+            
+            <div class="text-center flex flex-col items-center">
+                <div class="bg-black/60 px-6 py-2 rounded-full border border-red-400 backdrop-blur-sm shadow-[0_0_10px_rgba(248,113,113,0.5)]">
+                    <p class="text-2xl font-bold text-white" id="timeDisplay">60</p>
+                </div>
+                <div id="comboContainer" class="mt-2 text-3xl font-black text-orange-400 hidden drop-shadow-md">
+                    Combo x<span id="comboDisplay">2</span>
+                </div>
+            </div>
+
+            <div class="bg-black/60 p-3 rounded-lg border border-green-400 backdrop-blur-sm interactive-btn cursor-pointer hover:bg-black/80 transition shadow-lg" onclick="togglePause()">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+            </div>
+        </div>
+
+        <!-- หน้าจอ Loading โหลด AI -->
+        <div id="loadingScreen" class="absolute inset-0 flex flex-col items-center justify-center bg-gray-900/95 interactive-btn z-50">
+            <div class="w-20 h-20 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mb-6 shadow-[0_0_15px_rgba(59,130,246,0.5)]"></div>
+            <h1 class="text-3xl font-bold text-blue-300 mb-2 text-center px-4">กำลังโหลด AI Hand Tracking...</h1>
+            <p class="text-gray-400 text-center px-4">กรุณาอนุญาตให้เบราว์เซอร์ใช้งานกล้องของคุณ<br>อาจใช้เวลาสักครู่ในการโหลดโมเดลครั้งแรก</p>
+        </div>
+
+        <!-- หน้าจอ Start Game -->
+        <div id="startScreen" class="absolute inset-0 flex flex-col items-center justify-center bg-black/80 interactive-btn z-40 hidden backdrop-blur-sm">
+            <h1 class="text-5xl md:text-6xl font-black text-transparent bg-clip-text bg-gradient-to-br from-blue-400 via-teal-300 to-green-400 mb-8 drop-shadow-[0_5px_5px_rgba(0,0,0,0.8)] text-center px-4">AR Fish Hunter</h1>
+            
+            <div class="bg-gray-800/80 p-6 rounded-2xl max-w-md w-[90%] text-center mb-8 border border-gray-600 shadow-xl backdrop-blur-md">
+                <h2 class="text-2xl font-bold mb-4 text-yellow-300">วิธีเล่น (Hand Tracking)</h2>
+                <ul class="text-left text-gray-200 space-y-3 text-lg">
+                    <li class="flex items-center"><span class="text-2xl mr-3">✋</span> <strong>ขยับมือ:</strong> เลื่อนเป้าเล็งบนหน้าจอ</li>
+                    <li class="flex items-center"><span class="text-2xl mr-3">🤏</span> <strong>จีบนิ้ว:</strong> นิ้วโป้งแตะนิ้วชี้เพื่อยิง</li>
+                    <li class="flex items-center"><span class="text-2xl mr-3">🐟</span> <strong>ทำคะแนน:</strong> ยิงปลาให้ได้มากที่สุดใน 60 วินาที</li>
+                </ul>
+            </div>
+
+            <button onclick="startGame()" class="bg-gradient-to-r from-blue-600 to-teal-500 hover:from-blue-500 hover:to-teal-400 text-white font-bold py-4 px-12 rounded-full shadow-[0_0_20px_rgba(59,130,246,0.6)] transform hover:scale-105 transition-all text-2xl border-2 border-white/20">
+                เริ่มเกม!
+            </button>
+        </div>
+
+        <!-- หน้าจอ Game Over -->
+        <div id="gameOverScreen" class="absolute inset-0 flex flex-col items-center justify-center bg-black/90 interactive-btn z-40 hidden backdrop-blur-md">
+            <h1 class="text-6xl font-black text-red-500 mb-2 drop-shadow-[0_0_10px_rgba(239,68,68,0.8)]">หมดเวลา!</h1>
+            <p class="text-gray-300 mb-6 text-2xl">คะแนนรวมของคุณ</p>
+            <p class="text-8xl font-black text-yellow-400 mb-10 drop-shadow-[0_0_25px_rgba(250,204,21,0.8)]" id="finalScore">0</p>
+            
+            <button onclick="resetGame()" class="bg-gradient-to-r from-green-600 to-emerald-500 hover:from-green-500 hover:to-emerald-400 text-white font-bold py-4 px-12 rounded-full shadow-[0_0_20px_rgba(16,185,129,0.6)] transform hover:scale-105 transition-all text-2xl border-2 border-white/20">
+                เล่นอีกครั้ง
+            </button>
+        </div>
+        
+        <!-- หน้าจอ Pause -->
+        <div id="pauseScreen" class="absolute inset-0 flex flex-col items-center justify-center bg-black/70 interactive-btn z-30 hidden backdrop-blur-sm">
+            <h1 class="text-5xl font-bold text-white mb-8 drop-shadow-lg">หยุดชั่วคราว</h1>
+            <button onclick="togglePause()" class="bg-white text-black hover:bg-gray-200 font-bold py-3 px-10 rounded-full shadow-lg transition transform hover:scale-105 text-xl">
+                ทำต่อ
+            </button>
+        </div>
+
+    </div>
+
+    <script>
+        /**
+         * ==========================================
+         * MODULE 1: การตั้งค่าพื้นฐาน (main.js)
+         * ==========================================
+         */
+        const videoElement = document.querySelector('.input_video');
+        const canvasElement = document.getElementById('gameCanvas');
+        const ctx = canvasElement.getContext('2d');
+
+        // ปรับขนาด Canvas ให้พอดีกับหน้าจอ (Responsive)
+        function resizeCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // ตัวแปรสถานะเกม
+        let gameState = 'INIT'; // INIT, START, PLAYING, PAUSED, GAMEOVER
+        let score = 0;
+        let timeLeft = 60;
+        let combo = 0;
+        let comboTimer = 0;
+        let lastTime = 0;
+        let lastRealTime = 0; // สำหรับนับถอยหลังวินาที
+
+        // ตัวแปรเก็บพิกัดมือสำหรับการเล็ง (รองรับ 2 มือ)
+        let pointers = [
+            { x: -100, y: -100, isPinching: false, lastPinchState: false, active: false },
+            { x: -100, y: -100, isPinching: false, lastPinchState: false, active: false }
+        ];
+        let videoFrame = null;
+
+        // Arrays สำหรับเก็บ Object ต่างๆ ในฉาก
+        let fishes = [];
+        let bullets = [];
+        let particles = [];
+        let bubbles = [];
+        let floatingTexts = [];
+
+        /**
+         * ==========================================
+         * MODULE 2: ระบบเสียง (Audio.js) - ใช้ Web Audio API
+         * ==========================================
+         */
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        const SoundFX = {
+            playTone: (freq, type, duration, vol) => {
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(freq * 0.1, audioCtx.currentTime + duration);
+                
+                gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+                
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                osc.stop(audioCtx.currentTime + duration);
+            },
+            shoot: () => SoundFX.playTone(800, 'square', 0.15, 0.05), // เสียงปี๊บสั้นๆ (ลดความดังลง)
+            hit: () => SoundFX.playTone(150, 'sawtooth', 0.2, 0.1), // เสียงระเบิดต่ำๆ
+            combo: (level) => SoundFX.playTone(400 + (level * 50), 'sine', 0.3, 0.1) // เสียงสูงขึ้นตามคอมโบ
+        };
+
+        /**
+         * ==========================================
+         * MODULE 3: ระบบปลา (fish.js)
+         * ==========================================
+         */
+        const fishTypes = [
+            { emoji: '🐠', points: 10, speedMultiplier: 1, size: 30, prob: 0.5 },
+            { emoji: '🐡', points: 20, speedMultiplier: 0.8, size: 40, prob: 0.3 },
+            { emoji: '🦑', points: 30, speedMultiplier: 1.2, size: 35, prob: 0.15 },
+            { emoji: '🦈', points: 50, speedMultiplier: 1.8, size: 60, prob: 0.05 } // บอสฉลาม
+        ];
+
+        class Fish {
+            constructor() {
+                // สุ่มชนิดปลาตามความน่าจะเป็น
+                let rand = Math.random();
+                let cumulativeProb = 0;
+                let type = fishTypes[0];
+                for (let t of fishTypes) {
+                    cumulativeProb += t.prob;
+                    if (rand <= cumulativeProb) { type = t; break; }
+                }
+
+                this.emoji = type.emoji;
+                this.points = type.points;
+                this.radius = type.size;
+                
+                // สุ่มเกิดซ้ายหรือขวา
+                this.direction = Math.random() > 0.5 ? 1 : -1;
+                this.x = this.direction === 1 ? -100 : canvasElement.width + 100;
+                this.y = Math.random() * (canvasElement.height - 150) + 50;
+                
+                // ความเร็วและการขยับขึ้นลง (ปรับให้ลื่นไหลขึ้น)
+                this.speedX = (Math.random() * 150 + 100) * this.direction * type.speedMultiplier;
+                this.speedY = (Math.random() - 0.5) * 50;
+                this.wiggleSpeed = Math.random() * 2 + 1;
+                this.time = Math.random() * 100;
+                
+                this.active = true;
+            }
+
+            update(dt) {
+                this.x += this.speedX * dt;
+                this.y += Math.sin(this.time) * 1.5 + (this.speedY * dt); // ว่ายแบบคลื่น
+                this.time += this.wiggleSpeed * dt;
+
+                // ลบเมื่อหลุดจอ
+                if ((this.direction === 1 && this.x > canvasElement.width + 150) || 
+                    (this.direction === -1 && this.x < -150) || this.y < -100 || this.y > canvasElement.height + 100) {
+                    this.active = false;
+                }
+            }
+
+            draw(ctx) {
+                ctx.save();
+                ctx.translate(this.x, this.y);
+                // พลิกหน้าปลาตามทิศทาง (Emoji ปลาส่วนใหญ่หันหน้าไปซ้าย)
+                if (this.direction === 1) ctx.scale(-1, 1);
+                
+                ctx.font = `${this.radius * 2}px Arial`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                
+                // เพิ่มแสงเรืองแสงสีขาวให้ปลาเด่นชัดขึ้น
+                ctx.shadowColor = 'rgba(255, 255, 255, 0.8)';
+                ctx.shadowBlur = 20;
+                ctx.shadowOffsetX = 0;
+                ctx.shadowOffsetY = 0;
+                ctx.fillText(this.emoji, 0, 0);
+
+                // เพิ่มเงาสีดำให้ดูมีมิติ
+                ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+                ctx.shadowBlur = 8;
+                ctx.shadowOffsetX = 4;
+                ctx.shadowOffsetY = 4;
+                ctx.fillText(this.emoji, 0, 0);
+                
+                ctx.restore();
+            }
+        }
+
+        /**
+         * ==========================================
+         * MODULE 4: ระบบกระสุน (bullet.js)
+         * ==========================================
+         */
+        class Bullet {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+                this.radius = 15;
+                this.active = true;
+                this.life = 0.5; // กระสุนอยู่ 0.5 วินาที
+            }
+
+            update(dt) {
+                this.life -= dt;
+                // กระสุนพุ่งเข้าไปในจอ (เล็กลง) สร้างความรู้สึก 3D นิดๆ
+                this.radius -= dt * 30; 
+                if (this.life <= 0 || this.radius <= 0) this.active = false;
+            }
+
+            draw(ctx) {
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, Math.max(1, this.radius), 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(0, 255, 255, ${this.life * 2})`;
+                ctx.shadowBlur = 15;
+                ctx.shadowColor = 'cyan';
+                ctx.fill();
+                ctx.shadowBlur = 0; // Reset
+            }
+        }
+
+        /**
+         * ==========================================
+         * MODULE 5: ระบบเอฟเฟกต์ (particles.js)
+         * ==========================================
+         */
+        class Particle {
+            constructor(x, y, color) {
+                this.x = x; this.y = y;
+                this.vx = (Math.random() - 0.5) * 300;
+                this.vy = (Math.random() - 0.5) * 300;
+                this.life = 1.0;
+                this.color = color;
+                this.size = Math.random() * 6 + 3;
+            }
+            update(dt) {
+                this.x += this.vx * dt; 
+                this.y += this.vy * dt;
+                this.life -= dt * 2;
+                this.size = Math.max(0, this.size - dt * 5);
+            }
+            draw(ctx) {
+                ctx.fillStyle = this.color.replace(')', `, ${this.life})`).replace('rgb', 'rgba');
+                ctx.beginPath(); ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2); ctx.fill();
+            }
+        }
+
+        // เอฟเฟกต์ตัวเลขคะแนนลอยขึ้น
+        class FloatingText {
+            constructor(x, y, text, color) {
+                this.x = x; this.y = y; this.text = text;
+                this.color = color; this.life = 1.0; this.vy = -100;
+            }
+            update(dt) {
+                this.y += this.vy * dt;
+                this.life -= dt;
+            }
+            draw(ctx) {
+                ctx.save();
+                ctx.globalAlpha = Math.max(0, this.life);
+                ctx.font = 'bold 40px Arial';
+                ctx.textAlign = 'center';
+                ctx.fillStyle = this.color;
+                ctx.strokeStyle = 'black';
+                ctx.lineWidth = 4;
+                ctx.strokeText(this.text, this.x, this.y);
+                ctx.fillText(this.text, this.x, this.y);
+                ctx.restore();
+            }
+        }
+
+        // ฟองอากาศประดับฉากหลัง
+        class Bubble {
+            constructor() {
+                this.x = Math.random() * canvasElement.width;
+                this.y = canvasElement.height + Math.random() * 500;
+                this.speed = Math.random() * 100 + 50;
+                this.radius = Math.random() * 8 + 2;
+                this.wobble = Math.random() * Math.PI * 2;
+            }
+            update(dt) {
+                this.y -= this.speed * dt;
+                this.x += Math.sin(this.y * 0.02 + this.wobble) * 1.5;
+                if (this.y < -50) {
+                    this.y = canvasElement.height + 50;
+                    this.x = Math.random() * canvasElement.width;
+                }
+            }
+            draw(ctx) {
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+                ctx.fill();
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+        }
+        for(let i=0; i<30; i++) bubbles.push(new Bubble());
+
+
+        /**
+         * ==========================================
+         * MODULE 6: ระบบ AI ตรวจจับมือ (handTracking.js)
+         * ==========================================
+         */
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 2, // เปลี่ยนเป็น 2 เพื่อให้เล่นได้ทั้งสองมือ
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+
+        hands.onResults((results) => {
+            // เมื่อโหลดเสร็จและได้เฟรมแรก ซ่อนหน้า Loading
+            if (gameState === 'INIT') {
+                document.getElementById('loadingScreen').classList.add('hidden');
+                document.getElementById('startScreen').classList.remove('hidden');
+                gameState = 'START';
+            }
+
+            // บันทึกภาพวิดีโอล่าสุดไว้สำหรับวาดใน Game Loop
+            videoFrame = results.image;
+
+            // รีเซ็ตสถานะการแสดงผลของมือทั้ง 2 ข้าง
+            pointers[0].active = false;
+            pointers[1].active = false;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    if (i >= 2) break; // รองรับสูงสุด 2 มือ
+
+                    const landmarks = results.multiHandLandmarks[i];
+                    
+                    // จุดที่ 8 คือปลายนิ้วชี้, จุดที่ 4 คือปลายนิ้วโป้ง
+                    const indexTip = landmarks[8];
+                    const thumbTip = landmarks[4];
+
+                    pointers[i].active = true;
+                    // กลับค่า X เพื่อทำเป็นกระจก (Mirror) ให้ตรงกับการขยับ
+                    pointers[i].x = (1 - indexTip.x) * canvasElement.width;
+                    pointers[i].y = indexTip.y * canvasElement.height;
+
+                    // คำนวณระยะห่างระหว่างนิ้วชี้กับนิ้วโป้ง (Pinch Detection)
+                    const dx = indexTip.x - thumbTip.x;
+                    const dy = indexTip.y - thumbTip.y;
+                    const distance = Math.sqrt(dx * dx + dy * dy);
+
+                    // ถ้าระยะห่างน้อยกว่าค่าที่กำหนด ถือว่าจีบนิ้ว (Pinch)
+                    pointers[i].isPinching = distance < 0.05;
+                }
+            }
+        });
+
+        // เปิดกล้อง WebCam
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720,
+            facingMode: 'user'
+        });
+        camera.start();
+
+
+        /**
+         * ==========================================
+         * MODULE 7: ระบบ UI และ Game Logic
+         * ==========================================
+         */
+        function updateScoreUI() {
+            document.getElementById('scoreDisplay').innerText = score;
+        }
+
+        function updateComboUI() {
+            const comboContainer = document.getElementById('comboContainer');
+            if (combo > 1) {
+                comboContainer.classList.remove('hidden');
+                document.getElementById('comboDisplay').innerText = combo;
+                
+                // รีเซ็ตแอนิเมชันเพื่อให้เด้งใหม่ทุกครั้งที่คอมโบเพิ่ม
+                comboContainer.style.animation = 'none';
+                void comboContainer.offsetWidth; // Trigger reflow
+                comboContainer.style.animation = 'pop 0.6s ease-out forwards';
+            } else {
+                comboContainer.classList.add('hidden');
+            }
+        }
+
+        function startGame() {
+            // ขออนุญาตใช้เสียงเมื่อผู้เล่นคลิกปุ่ม
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            
+            document.getElementById('startScreen').classList.add('hidden');
+            document.getElementById('gameOverScreen').classList.add('hidden');
+            document.getElementById('hud').style.display = 'flex';
+            
+            score = 0;
+            timeLeft = 60;
+            combo = 0;
+            fishes = [];
+            bullets = [];
+            particles = [];
+            floatingTexts = [];
+            
+            updateScoreUI();
+            updateComboUI();
+            document.getElementById('timeDisplay').innerText = timeLeft;
+            
+            gameState = 'PLAYING';
+            lastTime = performance.now();
+            lastRealTime = performance.now();
+            requestAnimationFrame(gameLoop);
+        }
+
+        function togglePause() {
+            if (gameState === 'PLAYING') {
+                gameState = 'PAUSED';
+                document.getElementById('pauseScreen').classList.remove('hidden');
+            } else if (gameState === 'PAUSED') {
+                gameState = 'PLAYING';
+                document.getElementById('pauseScreen').classList.add('hidden');
+                lastTime = performance.now();
+                lastRealTime = performance.now();
+                requestAnimationFrame(gameLoop);
+            }
+        }
+
+        function resetGame() {
+            startGame();
+        }
+
+        /**
+         * ==========================================
+         * MODULE 8: Game Loop หลัก
+         * ==========================================
+         */
+        function gameLoop(timestamp) {
+            if (gameState !== 'PLAYING') return;
+
+            // คำนวณ Delta Time (dt) เพื่อให้ความเร็วคงที่ไม่ว่าจอจะ Hz เท่าไหร่
+            let dt = (timestamp - lastTime) / 1000;
+            // ป้องกัน dt พุ่งสูงผิดปกติเวลาสลับแท็บ
+            if (dt > 0.1) dt = 0.1; 
+            lastTime = timestamp;
+
+            // เคลียร์หน้าจอ
+            ctx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // 1. วาดวิดีโอจากกล้องเป็นฉากหลัง (Background AR)
+            if (videoFrame) {
+                ctx.save();
+                // วาดแบบ Mirror ให้ตรงกับการเคลื่อนที่ซ้ายขวาของคนเล่น
+                ctx.scale(-1, 1);
+                ctx.drawImage(videoFrame, -canvasElement.width, 0, canvasElement.width, canvasElement.height);
+                ctx.restore();
+                
+                // วาดเอฟเฟกต์สีใต้น้ำทับวิดีโอ (แต่อยู่หลังปลา เพื่อให้สีปลาสดใสชัดเจน)
+                let gradient = ctx.createLinearGradient(0, 0, 0, canvasElement.height);
+                gradient.addColorStop(0, 'rgba(0, 150, 255, 0.15)');
+                gradient.addColorStop(1, 'rgba(0, 50, 150, 0.4)');
+                ctx.fillStyle = gradient;
+                ctx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+            } else {
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+            }
+
+            // 2. วาดฟองอากาศใต้น้ำ
+            bubbles.forEach(b => {
+                b.update(dt);
+                b.draw(ctx);
+            });
+
+            // 3. ระบบจับเวลา (นับถอยหลัง)
+            if (timestamp - lastRealTime >= 1000) {
+                timeLeft--;
+                document.getElementById('timeDisplay').innerText = timeLeft;
+                lastRealTime = timestamp;
+
+                if (timeLeft <= 0) {
+                    gameState = 'GAMEOVER';
+                    document.getElementById('hud').style.display = 'none';
+                    document.getElementById('gameOverScreen').classList.remove('hidden');
+                    document.getElementById('finalScore').innerText = score;
+                    return; // หยุดลูป
+                }
+            }
+
+            // 4. ระบบจับเวลาของ Combo
+            if (combo > 0) {
+                comboTimer -= dt;
+                if (comboTimer <= 0) {
+                    combo = 0;
+                    updateComboUI();
+                }
+            }
+
+            // 5. ระบบสุ่มเกิดปลา (Spawn) - เพิ่มความยากเมื่อเวลาเหลือน้อย
+            let spawnRate = timeLeft > 30 ? 0.02 : 0.03; 
+            if (Math.random() < spawnRate) {
+                fishes.push(new Fish());
+            }
+
+            // 6. ระบบยิงปืน (จีบนิ้ว Pinch) สำหรับทุกมือที่ตรวจจับได้
+            for (let i = 0; i < 2; i++) {
+                let p = pointers[i];
+                if (p.active) {
+                    if (p.isPinching && !p.lastPinchState) {
+                        SoundFX.shoot();
+                        bullets.push(new Bullet(p.x, p.y));
+                    }
+                    p.lastPinchState = p.isPinching;
+                } else {
+                    p.lastPinchState = false;
+                }
+            }
+
+            // 7. อัปเดตและวาดปลา
+            for (let i = fishes.length - 1; i >= 0; i--) {
+                let f = fishes[i];
+                f.update(dt);
+                f.draw(ctx);
+                if (!f.active) fishes.splice(i, 1);
+            }
+
+            // 8. อัปเดต, วาดกระสุน และตรวจสอบการชน (Collision Detection)
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                let b = bullets[i];
+                b.update(dt);
+                b.draw(ctx);
+
+                if (b.active) {
+                    // เช็คชนกับปลาทุกตัว
+                    for (let j = fishes.length - 1; j >= 0; j--) {
+                        let f = fishes[j];
+                        
+                        // หาระยะห่างระหว่างศูนย์กลางกระสุนกับปลา
+                        let dx = b.x - f.x;
+                        let dy = b.y - f.y;
+                        let dist = Math.sqrt(dx * dx + dy * dy);
+                        
+                        // ถ้าระยะห่างน้อยกว่ารัศมีทั้งสองรวมกัน = ชน (Hit)
+                        if (dist < f.radius + b.radius) {
+                            b.active = false;
+                            f.active = false;
+                            
+                            // คำนวณ Combo
+                            combo++;
+                            comboTimer = 2.5; // ให้เวลา 2.5 วิ ในการยิงต่อเพื่อรักษาคอมโบ
+                            updateComboUI();
+                            
+                            // คำนวณคะแนน (คะแนนพื้นฐาน * จำนวนคอมโบ)
+                            let pointsEarned = f.points * combo;
+                            score += pointsEarned;
+                            updateScoreUI();
+                            
+                            // เสียงเอฟเฟกต์
+                            SoundFX.hit();
+                            if (combo > 1) SoundFX.combo(Math.min(combo, 10)); // จำกัดระดับเสียงสูงสูด
+                            
+                            // สร้างเอฟเฟกต์ระเบิด (Particles)
+                            for(let p=0; p < 20; p++) {
+                                particles.push(new Particle(f.x, f.y, 'rgb(255, 150, 50)'));
+                            }
+                            
+                            // สร้างตัวหนังสือบอกคะแนนเด้งขึ้นมา
+                            floatingTexts.push(new FloatingText(f.x, f.y, `+${pointsEarned}`, combo > 1 ? '#f59e0b' : '#4ade80'));
+                            
+                            break; // กระสุนโดนปลาตัวเดียวแล้วหายไป
+                        }
+                    }
+                }
+
+                if (!b.active) bullets.splice(i, 1);
+            }
+
+            // 9. อัปเดตและวาด Particles & Floating Texts
+            for (let i = particles.length - 1; i >= 0; i--) {
+                let p = particles[i];
+                p.update(dt); p.draw(ctx);
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+            
+            for (let i = floatingTexts.length - 1; i >= 0; i--) {
+                let ft = floatingTexts[i];
+                ft.update(dt); ft.draw(ctx);
+                if (ft.life <= 0) floatingTexts.splice(i, 1);
+            }
+
+            // 10. วาดเป้าเล็ง (Crosshair) ตามตำแหน่งมือแต่ละข้าง
+            for (let i = 0; i < 2; i++) {
+                let p = pointers[i];
+                if (p.active) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, 25, 0, Math.PI * 2);
+                    // เปลี่ยนสีเป้าถ้ากำลังจีบนิ้ว
+                    ctx.strokeStyle = p.isPinching ? '#ef4444' : 'rgba(52, 211, 153, 0.8)';
+                    ctx.lineWidth = 4;
+                    ctx.shadowBlur = 10;
+                    ctx.shadowColor = p.isPinching ? 'red' : 'green';
+                    ctx.stroke();
+                    
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+                    ctx.fillStyle = p.isPinching ? '#ef4444' : 'rgba(52, 211, 153, 0.8)';
+                    ctx.fill();
+                    ctx.restore();
+                }
+            }
+
+            // เรียกใช้ Game Loop ถัดไป
+            requestAnimationFrame(gameLoop);
+        }
+    </script>
+</body>
+</html>
